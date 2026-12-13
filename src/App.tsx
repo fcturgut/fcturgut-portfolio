@@ -18,148 +18,209 @@ export default function App() {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
   useEffect(() => {
-    const mediumUsername = "@fcturgut"; 
-    const rssUrl = `https://medium.com/feed/${mediumUsername}`;
-    
-    const fetchRss = async () => {
+    const mediumRssUrl = "https://medium.com/feed/@fcturgut";
+    const youtubeChannelId = "UCuPKOa-1kcTEhjsi2urBJ0Q";
+    const youtubeRssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${youtubeChannelId}`;
+    let cancelled = false;
+
+    const sanitizeHttpUrl = (rawUrl: string): string => {
+      const trimmed = rawUrl.trim();
+      if (!trimmed) return "";
       try {
-        // Try multiple proxies to ensure reliability and bypass CORS/adblockers
-        const proxies = [
-          `https://api.allorigins.win/raw?url=${encodeURIComponent(rssUrl)}`,
-          `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(rssUrl)}`,
-          `https://corsproxy.io/?${encodeURIComponent(rssUrl)}`
-        ];
-        
-        let xmlContent = "";
-        
-        for (const proxy of proxies) {
-          try {
-            const res = await fetch(proxy);
-            if (res.ok) {
-              const text = await res.text();
-              // Verify it looks like XML/RSS before accepting it
-              if (text && (text.includes('<rss') || text.includes('<feed'))) {
-                xmlContent = text;
-                break; // Successfully fetched valid XML
-              }
-            }
-          } catch (e) {
-            console.warn(`Proxy failed:`, e);
+        const parsed = new URL(trimmed);
+        return parsed.protocol === "https:" || parsed.protocol === "http:"
+          ? parsed.toString()
+          : "";
+      } catch {
+        return "";
+      }
+    };
+
+    const fetchViaProxies = async (rssUrl: string): Promise<string> => {
+      const proxies = [
+        `https://api.allorigins.win/raw?url=${encodeURIComponent(rssUrl)}`,
+        `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(rssUrl)}`,
+      ];
+
+      return Promise.any(
+        proxies.map(async (proxyUrl) => {
+          const res = await fetch(proxyUrl, {
+            signal: AbortSignal.timeout(5000),
+          });
+          if (!res.ok) {
+            throw new Error(`Proxy returned ${res.status}`);
+          }
+          const text = await res.text();
+          if (!text || (!text.includes("<rss") && !text.includes("<feed"))) {
+            throw new Error("Invalid XML response");
+          }
+          return text;
+        })
+      );
+    };
+
+    const fetchMediumFallback = async (): Promise<Article[]> => {
+      try {
+        const rss2jsonRes = await fetch(
+          `https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(mediumRssUrl)}`,
+          { signal: AbortSignal.timeout(5000) }
+        );
+        if (rss2jsonRes.ok) {
+          const data = await rss2jsonRes.json();
+          if (data?.status === "ok" && Array.isArray(data.items) && data.items.length > 0) {
+            return data.items.slice(0, 3).map((item: Record<string, string>) => ({
+              title: item.title || "",
+              link: sanitizeHttpUrl(item.link || ""),
+              pubDate: item.pubDate || "",
+              thumbnail: sanitizeHttpUrl(item.thumbnail || ""),
+              description: item.description || item.content || "",
+            }));
           }
         }
+      } catch {
+        // Continue to XML proxy fallback
+      }
 
-        if (!xmlContent) {
-          throw new Error("Failed to fetch valid RSS feed from all proxies");
-        }
+      const xmlContent = await fetchViaProxies(mediumRssUrl);
+      const parser = new DOMParser();
+      const xmlDoc = parser.parseFromString(xmlContent, "text/xml");
+      const items = xmlDoc.querySelectorAll("item");
 
-        const parser = new DOMParser();
-        const xmlDoc = parser.parseFromString(xmlContent, "text/xml");
-        const items = xmlDoc.querySelectorAll("item");
-        
-        const parsedArticles: Article[] = Array.from(items).slice(0, 3).map(item => {
-          const title = item.querySelector("title")?.textContent || "";
-          const link = item.querySelector("link")?.textContent || "";
-          const pubDate = item.querySelector("pubDate")?.textContent || "";
-          
-          // Medium uses content:encoded for the full post
-          // We try different ways to get the content
-          let content = "";
-          const encodedContent = item.getElementsByTagName("content:encoded")[0] || 
-                                item.getElementsByTagName("encoded")[0];
-          
-          if (encodedContent) {
-            content = encodedContent.textContent || "";
-          } else {
-            content = item.querySelector("description")?.textContent || "";
-          }
-          
-          // Extract thumbnail from content
-          const imgMatch = content.match(/<img[^>]+src="([^">]+)"/);
-          const thumbnail = imgMatch ? imgMatch[1] : "";
+      return Array.from(items)
+        .slice(0, 3)
+        .map((item) => {
+          const title = item.querySelector("title")?.textContent?.trim() || "";
+          const link = sanitizeHttpUrl(item.querySelector("link")?.textContent || "");
+          const pubDate = item.querySelector("pubDate")?.textContent?.trim() || "";
+          const encodedContent =
+            item.getElementsByTagName("content:encoded")[0] ||
+            item.getElementsByTagName("encoded")[0];
+          const content = encodedContent?.textContent || item.querySelector("description")?.textContent || "";
+
+          const imgMatches = Array.from(content.matchAll(/<img[^>]+src=["']([^"']+)["']/gi));
+          const validImg = imgMatches
+            .map((m) => sanitizeHttpUrl(m[1]))
+            .find((url) => url && !url.includes("stat?event=post.opened") && !url.includes("medium.com/_/stat"));
 
           return {
             title,
             link,
             pubDate,
-            thumbnail,
-            description: content
+            thumbnail: validImg || "",
+            description: content,
           };
-        });
-
-        if (parsedArticles.length > 0) {
-          setArticles(parsedArticles);
-        }
-        setLoading(false);
-      } catch (err) {
-        console.error("RSS Fetch error:", err);
-        setLoading(false);
-      }
+        })
+        .filter((item) => Boolean(item.title && item.link));
     };
 
-    const fetchYouTube = async () => {
-      const channelId = "UCuPKOa-1kcTEhjsi2urBJ0Q";
-      const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
-      
-      try {
-        const proxies = [
-          `https://api.allorigins.win/raw?url=${encodeURIComponent(rssUrl)}`,
-          `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(rssUrl)}`,
-          `https://corsproxy.io/?${encodeURIComponent(rssUrl)}`
-        ];
-        
-        let xmlContent = "";
-        
-        for (const proxy of proxies) {
-          try {
-            const res = await fetch(proxy);
-            if (res.ok) {
-              const text = await res.text();
-              if (text && text.includes('<feed')) {
-                xmlContent = text;
-                break;
-              }
-            }
-          } catch (e) {
-            console.warn(`YouTube Proxy failed:`, e);
-          }
-        }
+    const fetchYouTubeFallback = async (): Promise<Article[]> => {
+      const xmlContent = await fetchViaProxies(youtubeRssUrl);
+      const parser = new DOMParser();
+      const xmlDoc = parser.parseFromString(xmlContent, "text/xml");
+      const entries = xmlDoc.querySelectorAll("entry");
 
-        if (!xmlContent) {
-          throw new Error("Failed to fetch valid YouTube RSS feed");
-        }
-
-        const parser = new DOMParser();
-        const xmlDoc = parser.parseFromString(xmlContent, "text/xml");
-        const entries = xmlDoc.querySelectorAll("entry");
-        
-        const parsedVideos: Article[] = Array.from(entries).slice(0, 3).map(entry => {
-          const title = entry.querySelector("title")?.textContent || "";
-          const link = entry.querySelector("link")?.getAttribute("href") || "";
-          const pubDate = entry.querySelector("published")?.textContent || "";
+      return Array.from(entries)
+        .slice(0, 3)
+        .map((entry) => {
+          const title = entry.querySelector("title")?.textContent?.trim() || "";
+          const videoId = entry.getElementsByTagName("yt:videoId")[0]?.textContent?.trim() || "";
+          const link = sanitizeHttpUrl(
+            entry.querySelector("link[rel='alternate']")?.getAttribute("href") ||
+              entry.querySelector("link")?.getAttribute("href") ||
+              (videoId ? `https://www.youtube.com/watch?v=${videoId}` : "")
+          );
+          const pubDate = entry.querySelector("published")?.textContent?.trim() || "";
           const description = entry.getElementsByTagName("media:description")[0]?.textContent || "";
-          const thumbnail = entry.getElementsByTagName("media:thumbnail")[0]?.getAttribute("url") || "";
+          const thumbnail = sanitizeHttpUrl(
+            entry.getElementsByTagName("media:thumbnail")[0]?.getAttribute("url") ||
+              (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : "")
+          );
 
           return {
             title,
             link,
             pubDate,
             thumbnail,
-            description
+            description,
           };
-        });
-
-        if (parsedVideos.length > 0) {
-          setYoutubeVideos(parsedVideos);
-        }
-        setYoutubeLoading(false);
-      } catch (err) {
-        console.error("YouTube Fetch error:", err);
-        setYoutubeLoading(false);
-      }
+        })
+        .filter((item) => Boolean(item.title && item.link));
     };
 
-    fetchRss();
-    fetchYouTube();
+    const loadFeeds = async () => {
+      let mediumItems: Article[] = [];
+      let youtubeItems: Article[] = [];
+
+      try {
+        const res = await fetch("/api/feeds", {
+          signal: AbortSignal.timeout(10000),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data?.articles)) {
+            mediumItems = data.articles;
+          }
+          if (Array.isArray(data?.videos)) {
+            youtubeItems = data.videos;
+          }
+        }
+      } catch (err) {
+        console.warn("Primary /api/feeds endpoint unavailable, using fallback:", err);
+      }
+
+      if (!cancelled && mediumItems.length > 0) {
+        setArticles(mediumItems);
+        setLoading(false);
+      }
+      if (!cancelled && youtubeItems.length > 0) {
+        setYoutubeVideos(youtubeItems);
+        setYoutubeLoading(false);
+      }
+
+      const fallbackTasks: Promise<void>[] = [];
+
+      if (mediumItems.length === 0) {
+        fallbackTasks.push(
+          fetchMediumFallback()
+            .then((items) => {
+              if (!cancelled && items.length > 0) {
+                setArticles(items);
+              }
+            })
+            .catch((err) => {
+              console.error("Medium fallback error:", err);
+            })
+            .finally(() => {
+              if (!cancelled) setLoading(false);
+            })
+        );
+      }
+
+      if (youtubeItems.length === 0) {
+        fallbackTasks.push(
+          fetchYouTubeFallback()
+            .then((items) => {
+              if (!cancelled && items.length > 0) {
+                setYoutubeVideos(items);
+              }
+            })
+            .catch((err) => {
+              console.error("YouTube fallback error:", err);
+            })
+            .finally(() => {
+              if (!cancelled) setYoutubeLoading(false);
+            })
+        );
+      }
+
+      await Promise.all(fallbackTasks);
+    };
+
+    loadFeeds();
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   return (
@@ -372,13 +433,21 @@ export default function App() {
               ))
             ) : articles.length > 0 ? (
               articles.map((article, index) => (
-                <ArticleCard key={index} article={article} index={index} />
+                <ArticleCard key={article.link || index} article={article} index={index} />
               ))
             ) : (
               // Fallback if no articles found
               <div className="col-span-full py-20 text-center border border-dashed border-white/10 rounded-lg">
                 <BookOpen className="mx-auto mb-4 text-white/20" size={32} />
-                <p className="text-white/40 font-light">No articles found. Check your Medium username in the code.</p>
+                <p className="text-white/60 font-light mb-4">Unable to load Medium articles right now.</p>
+                <a
+                  href="https://medium.com/@fcturgut"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-2 text-xs font-mono uppercase tracking-widest text-white/70 hover:text-white border-b border-white/20 pb-1 transition-colors"
+                >
+                  Read directly on Medium <ArrowUpRight size={14} />
+                </a>
               </div>
             )}
           </div>
@@ -416,13 +485,21 @@ export default function App() {
               ))
             ) : youtubeVideos.length > 0 ? (
               youtubeVideos.map((video, index) => (
-                <ArticleCard key={index} article={video} index={index} actionLabel="Watch Video" />
+                <ArticleCard key={video.link || index} article={video} index={index} actionLabel="Watch Video" />
               ))
             ) : (
               // Fallback if no videos found
               <div className="col-span-full py-20 text-center border border-dashed border-white/10 rounded-lg">
                 <BookOpen className="mx-auto mb-4 text-white/20" size={32} />
-                <p className="text-white/40 font-light">No videos found.</p>
+                <p className="text-white/60 font-light mb-4">Unable to load YouTube videos right now.</p>
+                <a
+                  href="https://youtube.com/@fatihcihatturgut?si=g78LBJbSvIp9iQds"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-2 text-xs font-mono uppercase tracking-widest text-white/70 hover:text-white border-b border-white/20 pb-1 transition-colors"
+                >
+                  Watch directly on YouTube <ArrowUpRight size={14} />
+                </a>
               </div>
             )}
           </div>
@@ -462,20 +539,35 @@ function ArticleCard({ article, index, actionLabel = "Read Article" }: { article
     if (article.thumbnail && !article.thumbnail.includes('stat?event=post.opened')) {
       return article.thumbnail;
     }
-    // Try to find an image tag in the description
-    const imgMatch = article.description.match(/<img[^>]+src="([^">]+)"/);
-    if (imgMatch && imgMatch[1]) {
-      return imgMatch[1];
+    const imgMatches = Array.from(article.description.matchAll(/<img[^>]+src=["']([^"']+)["']/gi));
+    const validImg = imgMatches
+      .map((m) => m[1])
+      .find((url) => url.startsWith("http") && !url.includes("stat?event=post.opened") && !url.includes("medium.com/_/stat"));
+    if (validImg) {
+      return validImg;
     }
     return `https://picsum.photos/seed/${encodeURIComponent(article.title)}/800/450`;
   };
 
-  // Helper to strip HTML and get first few sentences
+  // Helper to strip HTML, decode entities safely, and get first few sentences
   const getSnippet = (html: string) => {
-    // Remove all HTML tags
-    const text = html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
-    return text.slice(0, 140) + '...';
+    const rawText = html
+      .replace(/<figure[\s\S]*?<\/figure>/gi, " ")
+      .replace(/<[^>]*>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const doc = new DOMParser().parseFromString(rawText, "text/html");
+    const decoded = (doc.body.textContent || rawText).replace(/\s+/g, " ").trim();
+    if (!decoded) return "";
+    if (decoded.length <= 140) return decoded;
+    return decoded.slice(0, 140).trim() + "...";
   };
+
+  const formattedDate = (() => {
+    const parsed = new Date(article.pubDate);
+    if (Number.isNaN(parsed.getTime())) return "";
+    return parsed.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  })();
 
   const articleImage = getThumbnail(article);
 
@@ -498,9 +590,11 @@ function ArticleCard({ article, index, actionLabel = "Read Article" }: { article
           referrerPolicy="no-referrer"
         />
       </div>
-      <p className="text-[10px] font-mono uppercase tracking-widest text-white/30 mb-3">
-        {new Date(article.pubDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
-      </p>
+      {formattedDate && (
+        <p className="text-[10px] font-mono uppercase tracking-widest text-white/30 mb-3">
+          {formattedDate}
+        </p>
+      )}
       <h4 className="text-xl font-light mb-4 group-hover:text-white transition-colors leading-snug">
         {article.title}
       </h4>
